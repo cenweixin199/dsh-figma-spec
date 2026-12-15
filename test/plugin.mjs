@@ -83,13 +83,54 @@ for (const t of tools) {
   check(`${t.name}: has parameters`, !!t.parameters && Object.keys(t.parameters).length > 0);
 }
 
-console.log('\n[4] Required parameters declared');
-const req = (n) => Object.entries(tools.find((t) => t.name === n).parameters)
-  .filter(([, v]) => v.required).map(([k]) => k).sort();
+/**
+ * `register()` publishes `parameters` as the wire schema verbatim, so the tool
+ * must hand it a compiled JSON Schema object — not the author-facing
+ * `{ url: { type, required, description } }` shorthand that `defineTool()`
+ * compiles for you. Shipping the shorthand is what made the provider reject
+ * every turn with `Invalid schema for function ': at '/format': {...} is not
+ * type "string"'`, so these assertions guard the exact failure.
+ */
+console.log('\n[4] parameters are wire-valid JSON Schema');
+for (const t of tools) {
+  const p = t.parameters;
+  check(`${t.name}: object-rooted`, p?.type === 'object');
+  check(`${t.name}: has properties map`, !!p?.properties && typeof p.properties === 'object');
+  check(`${t.name}: additionalProperties is boolean`, typeof p?.additionalProperties === 'boolean');
+  const required = p?.required;
+  check(
+    `${t.name}: required is a string array`,
+    required === undefined || (Array.isArray(required) && required.every((k) => typeof k === 'string')),
+  );
+  if (Array.isArray(required)) {
+    check(
+      `${t.name}: required names declared properties`,
+      required.every((k) => Object.hasOwn(p.properties, k)),
+      required.join(', '),
+    );
+  }
+  // The regression itself: each property value must BE a schema with a scalar
+  // `type`, never the shorthand spec object that carries `required: true`.
+  const bad = Object.entries(p?.properties ?? {}).filter(
+    ([, spec]) => typeof spec?.type !== 'string' || Object.hasOwn(spec, 'required'),
+  );
+  check(`${t.name}: every property is a bare schema`, bad.length === 0, bad.map(([k]) => k).join(', '));
+}
+
+console.log('\n[4b] Required parameters declared');
+const req = (n) => [...(tools.find((t) => t.name === n).parameters.required ?? [])].sort();
 check('figma_get_spec requires url', JSON.stringify(req('figma_get_spec')) === '["url"]');
 check('figma_get_typography requires url', JSON.stringify(req('figma_get_typography')) === '["url"]');
 check('figma_get_palette requires url', JSON.stringify(req('figma_get_palette')) === '["url"]');
 check('figma_diff_nodes requires left,right', JSON.stringify(req('figma_diff_nodes')) === '["left","right"]');
+
+console.log('\n[4c] Enum stays a scalar enum on the property');
+const formatSchema = tools.find((t) => t.name === 'figma_get_spec').parameters.properties.format;
+check('format is type string', formatSchema?.type === 'string');
+check(
+  'format enum preserved',
+  JSON.stringify(formatSchema?.enum) === JSON.stringify(['summary', 'csv', 'markdown', 'tree']),
+);
 
 console.log('\n[5] render() produces content blocks');
 const spec = tools.find((t) => t.name === 'figma_get_spec');

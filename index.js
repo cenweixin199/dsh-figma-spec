@@ -75,6 +75,40 @@ const textOutput = {
   render: (_args, value) => [{ type: 'text', text: String(value ?? '') }],
 };
 
+/**
+ * Compile the author-facing property map into the raw JSON Schema that
+ * `tools.register()` actually publishes.
+ *
+ * `defineTool()` compiles `{ url: { type: 'string', required: true } }` for
+ * you; `register()` does not — it takes `parameters` as the wire schema
+ * verbatim. Passing the shorthand there shipped each property *spec* as the
+ * property *schema*, so the request carried
+ * `parameters.format = { type: 'string', enum: [...], description: '...' }`.
+ * The provider validates tool schemas before inference and rejected the whole
+ * turn with `Invalid schema for function 'figma_get_spec': at '/format': ...
+ * is not type "string"`, so none of these tools could ever run.
+ *
+ * Keeping the compile step local preserves the package's zero-dependency
+ * contract: importing `defineTool` from `@deepseek-ai/dsh-tools` would break
+ * activation for directory installs, which resolve from their real path rather
+ * than the profile's hoisted node_modules.
+ */
+function compileParameters(props) {
+  const properties = {};
+  const required = [];
+  for (const [key, spec] of Object.entries(props)) {
+    const { required: isRequired, ...schema } = spec;
+    properties[key] = schema;
+    if (isRequired === true) required.push(key);
+  }
+  return {
+    type: 'object',
+    properties,
+    ...(required.length > 0 ? { required } : {}),
+    additionalProperties: false,
+  };
+}
+
 const NOT_CONFIGURED = [
   'No Figma personal access token is configured.',
   '',
@@ -183,7 +217,7 @@ export function apply(ctx, config) {
     name: 'figma_get_spec',
     description:
       "Read a Figma frame's real style data and render it as a spec. Returns every node's box, fills, strokes (including per-side weights), gradients, effects, radii, arc data, grid gaps, and typography. Use this when the user asks for a design's actual colors, sizes, spacing, radii, or a complete style specification - not when they want code generated from a design.",
-    parameters: {
+    parameters: compileParameters({
       url: {
         type: 'string',
         required: true,
@@ -198,7 +232,7 @@ export function apply(ctx, config) {
         type: 'number',
         description: 'Cap on returned records for csv/markdown/tree. Defaults to the plugin config.',
       },
-    },
+    }),
     output: textOutput,
     async execute(args, exec) {
       const loaded = await loadRecords(args.url, exec);
@@ -222,9 +256,9 @@ export function apply(ctx, config) {
     name: 'figma_get_typography',
     description:
       "List the type scale of a Figma frame: every font family, size, weight, and line height combination, with how many nodes use it and example copy. Use this to build a typography token sheet or verify a UI's text styles match a design.",
-    parameters: {
+    parameters: compileParameters({
       url: { type: 'string', required: true, description: 'Figma design URL or <fileKey>#<nodeId>.' },
-    },
+    }),
     output: textOutput,
     async execute(args, exec) {
       const loaded = await loadRecords(args.url, exec);
@@ -254,9 +288,9 @@ export function apply(ctx, config) {
     name: 'figma_get_palette',
     description:
       'List every distinct fill, stroke, gradient, and effect used in a Figma frame, ordered by how often each appears, with example node paths. Use this to derive color tokens, audit inconsistent colors, or confirm a design uses a single brand color.',
-    parameters: {
+    parameters: compileParameters({
       url: { type: 'string', required: true, description: 'Figma design URL or <fileKey>#<nodeId>.' },
-    },
+    }),
     output: textOutput,
     async execute(args, exec) {
       const loaded = await loadRecords(args.url, exec);
@@ -283,7 +317,7 @@ export function apply(ctx, config) {
     name: 'figma_diff_nodes',
     description:
       'Compare the styles of two Figma nodes and report per-property differences (box, fills, strokes, radii, effects, opacity, layout, typography, text). Use this to check whether an implemented screen still matches its design, or to see what changed between two revisions.',
-    parameters: {
+    parameters: compileParameters({
       left: {
         type: 'string',
         required: true,
@@ -295,7 +329,7 @@ export function apply(ctx, config) {
         description: 'Figma design URL or <fileKey>#<nodeId> for the comparison.',
       },
       limit: { type: 'number', description: 'Maximum changed nodes to list. Defaults to 100.' },
-    },
+    }),
     output: textOutput,
     async execute(args, exec) {
       const left = await loadRecords(args.left, exec);
