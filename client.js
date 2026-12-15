@@ -160,12 +160,35 @@ window.__ModuleLoader__.load({
       '.fs-switch[aria-checked="true"]::after{transform:translateX(14px)}',
       '.fs-switch:disabled{opacity:.45;cursor:default}',
       '.fs-switch:focus-visible{outline:2px solid var(--fs-brand);outline-offset:2px}',
+      '.fs-panel{flex:1;min-width:0;min-height:0;overflow:auto;background:var(--dsw-alias-bg-base,#fff)}',
+      '.fs-panel .fs-root{max-width:calc(960px + 2 * clamp(24px,4vw,48px));margin:0 auto;padding:28px clamp(24px,4vw,48px) 48px;box-sizing:border-box;min-height:100%}',
+      "html[data-platform='darwin'] .fs-panel .fs-root{padding-top:calc(28px + var(--dsh-frame-top-clearance,0px))}",
     ].join('\n');
 
     function pickLang() {
       const lang = (typeof navigator !== 'undefined' && navigator.language) || 'en';
       return lang.toLowerCase().startsWith('zh') ? ZH : EN;
     }
+
+    // Both the settings page and the apply() scope live in this factory
+    // closure. The page publishes every successfully persisted switch value
+    // here so apply() can register or dispose the sidebar row and its main
+    // panel without a reload.
+    const settingsListeners = new Set();
+    const publishSettings = (value) => {
+      const next = { sidebarPanel: value?.sidebarPanel === true };
+      for (const listener of [...settingsListeners]) {
+        try {
+          listener(next);
+        } catch (error) {
+          console.error('[dsh-figma-spec] settings listener failed', error);
+        }
+      }
+    };
+    const subscribeSettings = (listener) => {
+      settingsListeners.add(listener);
+      return () => settingsListeners.delete(listener);
+    };
 
     function FigmaLogo(props) {
       const size = props.size ?? 20;
@@ -202,6 +225,7 @@ window.__ModuleLoader__.load({
       const [state, setState] = React.useState(null);
       const [settings, setSettings] = React.useState(null);
       const [busy, setBusy] = React.useState(false);
+      const [settingsBusy, setSettingsBusy] = React.useState(false);
       const [token, setToken] = React.useState('');
       const [message, setMessage] = React.useState(null);
 
@@ -222,6 +246,7 @@ window.__ModuleLoader__.load({
           const body = await res.json();
           if (!res.ok) throw new Error(body?.error || String(res.status));
           setSettings(body);
+          publishSettings(body);
         } catch {
           setSettings({ sidebarPanel: false });
         }
@@ -275,8 +300,11 @@ window.__ModuleLoader__.load({
       };
 
       const toggleSidebar = async () => {
+        if (settingsBusy) return;
         const next = !(settings?.sidebarPanel === true);
         const previous = settings;
+        setSettingsBusy(true);
+        setMessage(null);
         setSettings({ ...(settings ?? {}), sidebarPanel: next });
         try {
           const res = await fetch(SETTINGS_PATH, {
@@ -288,9 +316,12 @@ window.__ModuleLoader__.load({
           const body = await res.json();
           if (!res.ok) throw new Error(body?.error || String(res.status));
           setSettings(body);
+          publishSettings(body);
         } catch (err) {
           setSettings(previous ?? { sidebarPanel: !next });
           setMessage({ kind: 'err', text: `${t.saveError}: ${err.message}` });
+        } finally {
+          setSettingsBusy(false);
         }
       };
 
@@ -405,11 +436,12 @@ window.__ModuleLoader__.load({
             h(Switch, {
               checked: settings?.sidebarPanel === true,
               label: t.sidebarPanel,
-              disabled: settings === null,
+              disabled: settings === null || settingsBusy,
               onChange: toggleSidebar,
             }),
           ),
         ),
+        message ? h('div', { className: `fs-msg ${message.kind}` }, message.text) : null,
       );
 
       return h(
@@ -454,6 +486,15 @@ window.__ModuleLoader__.load({
       );
     }
 
+    /**
+     * The sidebar row selects a root `main` panel by the same id. This wrapper
+     * gives that main panel the scroll region and page insets the frame expects;
+     * the same Page is also rendered inside the bundle detail slot.
+     */
+    function PanelPage() {
+      return h('div', { className: 'fs-panel' }, h(Page));
+    }
+
     return {
       inject: ['slots', 'locale'],
       apply(ctx) {
@@ -488,6 +529,8 @@ window.__ModuleLoader__.load({
 
         // Optional sidebar row, driven by the persisted setting: registered and
         // disposed as it flips, so the left rail changes without a reload.
+        // The row's id must also exist as a root `main` keyed slot: the sidebar
+        // calls layout.selectPanel(id), which rejects an id with no main panel.
         let panelDisposer = null;
         let panelWanted = false;
 
@@ -500,33 +543,58 @@ window.__ModuleLoader__.load({
             panelDisposer = null;
           }
           if (!wanted) return;
-          panelDisposer = injectSlot('sidebar.panellist', () =>
-            ctx.slots.register(
-              {
-                name: 'sidebar.panellist',
-                id: NS,
-                order: 42,
-                label: () => (pickLang() === ZH ? PANEL_LABEL_ZH : PANEL_LABEL_EN),
-                locale: NS,
-              },
-              FigmaLogo,
+          const disposers = [];
+          const keep = (dispose) => {
+            if (typeof dispose === 'function') disposers.push(dispose);
+          };
+          keep(injectSlot('main', () => ctx.slots.register({ name: 'main', key: NS, locale: NS }, PanelPage)));
+          keep(
+            injectSlot('sidebar.panellist', () =>
+              ctx.slots.register(
+                {
+                  name: 'sidebar.panellist',
+                  id: NS,
+                  order: 42,
+                  label: () => (pickLang() === ZH ? PANEL_LABEL_ZH : PANEL_LABEL_EN),
+                  locale: NS,
+                },
+                FigmaLogo,
+              ),
             ),
           );
-          if (typeof panelDisposer === 'function') ctx.effect(() => panelDisposer);
+          panelDisposer = () => {
+            while (disposers.length > 0) {
+              const dispose = disposers.pop();
+              try {
+                dispose();
+              } catch (error) {
+                console.error('[dsh-figma-spec] panel disposal failed', error);
+              }
+            }
+          };
         };
 
         ctx.effect(() => {
           let alive = true;
+          // A switch event is newer than the initial GET. If it arrives first,
+          // the GET's possibly stale answer must not undo it.
+          let received = false;
+          const stopListening = subscribeSettings((value) => {
+            received = true;
+            if (alive) applyPanel(value);
+          });
           fetch(SETTINGS_PATH, { credentials: 'same-origin' })
             .then((r) => (r.ok ? r.json() : null))
             .then((value) => {
-              if (alive && value) applyPanel(value);
+              if (alive && !received && value) applyPanel(value);
             })
             .catch(() => {});
           return () => {
             alive = false;
+            stopListening();
             if (typeof panelDisposer === 'function') panelDisposer();
             panelDisposer = null;
+            panelWanted = false;
           };
         });
       },
