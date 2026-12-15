@@ -1,6 +1,6 @@
 {
   "name": "dsh-figma-spec",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": false,
   "type": "module",
   "description": "Read a Figma frame's real style data (box, fills, per-side strokes, gradients, effects, radii, arc data, grid gaps, typography) over the REST API and render it as a spec table, type scale, palette, or node diff.",
